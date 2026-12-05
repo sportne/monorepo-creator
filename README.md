@@ -1,2 +1,3 @@
-# monorepo-creator
-A collection of scripts that help with creating a monolithic repository from existing repositories
+# Monorepo Creator
+
+Planned utilities for combining existing Git repositories into a monorepo. Implementation is pending.
