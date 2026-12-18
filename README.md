@@ -1,99 +1,95 @@
 # Monorepo Creator
 
 Migrate several Git repositories into one for a new major version. Each project
-gets its own directory. Keep the original repositories for maintenance releases.
+gets its own directory. Keep the originals for maintenance releases.
 
-**Data flows only from B to A.** Build `main` on B. A imports that exact history
-and merges its private changes into `main-plus`. Keep A's repositories, config,
-logs and reports on A. Use your own access controls to enforce isolation.
-The tool works in temporary clones and never pushes.
+**Run once on B, then once on A.** Each run takes a single JSON file containing
+the project list, paths and migration settings. The tool uses temporary clones
+and never pushes.
 
-## 1. Configure both systems
+| System | Example file | Result |
+| --- | --- | --- |
+| B (upstream) | [migration-b.example.json](config/migration-b.example.json) | `main` and a transfer package |
+| A (downstream) | [migration-a.example.json](config/migration-a.example.json) | An identical `main` and a checked-out `main-plus` with A's private changes |
 
 Use the same toolkit revision and Git version on both systems. You'll need
 Bash, Python 3.9+, Git 2.38+, a configured Git identity and full SHA-1 histories.
-The toolkit includes `git-filter-repo`.
+Run the commands below from the toolkit root.
 
-From the toolkit root on each system, copy the [example config](config/repos.conf)
-and edit the copy to use that system's sources.
-
-```bash
-cp config/repos.conf config/repos.local
-```
-
-**On B**
-
-```text
-# id   source             folder
-api    /srv/b/api.git     api
-web    /srv/b/web.git     web
-```
-
-**On A**
-
-```text
-# id   source             folder   shared-ref        downstream-ref
-api    /srv/a/api.git     api      refs/heads/main   main-plus
-web    /srv/a/web.git     web      refs/heads/main   -
-```
-
-Make sure A's local `main` contains B's selected commit for each project.
-Match IDs, folders and shared refs across systems. The last two columns
-default to `refs/heads/main` and `main-plus`. Use `-` on A for a project with
-no private branch. If maintenance work is ongoing, [pin the cutover](docs/migration.md#pin-the-cutover).
-
-## 2. Build on B
-
-Choose a new output directory outside the source repositories. Review
-[optional settings](#optional-settings-on-b) before running the build.
+## 1. Build on B
 
 ```bash
-bash scripts/monorepo_init.sh b --config config/repos.local --output migration-b
+cp config/migration-b.example.json config/migration.local.json
+```
+
+Edit `config/migration.local.json`. Replace the example `api` and `web` projects
+with your own. Set each `source` to a B-local path or Git URL. Choose a new
+`output` directory outside the source repositories. Relative paths start at
+the JSON file's directory, so `../migration-b` puts the output in the toolkit root.
+
+The example [interleaves histories](docs/migration.md#historical-checkouts),
+[shrinks historical files over 500 KB](docs/migration.md#large-files) and
+[carries earlier versions forward](docs/migration.md#carry-forward) for release
+tags. Set `"large_files": "keep"` to retain all historical bytes.
+
+Preview the release table, then run the migration with the same file.
+
+```bash
+bash scripts/monorepo_init.sh analyze-tags config/migration.local.json
+bash scripts/monorepo_init.sh config/migration.local.json
 ```
 
 After `Verified`, build and test your project in `migration-b/monorepo`.
-Transfer **only** `main.bundle` and `manifest.json` from `migration-b/transfer/`
-together through your approved one-way channel. Keep a copy on B for retries.
+
+## 2. Transfer from B to A
+
+Copy **only these two files** through your approved one-way channel into the
+same directory on A. This example uses `/incoming/v4`.
+
+- `migration-b/transfer/main.bundle`
+- `migration-b/transfer/manifest.json`
+
+Keep the package on B for retries. Keep A's configuration, repositories,
+logs and reports on A. Use your own access controls to enforce isolation.
 
 ## 3. Import on A
 
-Point `--input` at the directory containing both transferred files. A reads
-the migration settings from B's manifest.
+```bash
+cp config/migration-a.example.json config/migration.local.json
+```
+
+Edit A's copy. Set `input` to the directory containing both transferred files
+and point each `source` at A's local repository. Match B's project IDs, folders
+and shared refs. A's local `main` must contain B's selected commit in each project.
+
+The example imports both projects' `main-plus` branches. For a project without
+private changes, set `"downstream_ref": "-"`. A inherits B's history, cleanup
+and release settings.
 
 ```bash
-bash scripts/monorepo_init.sh a --config config/repos.local \
-  --input /incoming/v4 --output migration-a
+bash scripts/monorepo_init.sh config/migration.local.json
+git -C migration-a/monorepo branch
 git -C migration-a/monorepo diff --stat main main-plus
 ```
 
-Build and test `migration-a/monorepo` on `main-plus`. Review any
-[cleanup warnings](docs/migration.md#large-files) in `migration-a/local-report.json`.
+Build and test `migration-a/monorepo` on `main-plus`. Review any cleanup
+warnings in `migration-a/local-report.json`.
 
-## 4. Publish
+## 4. Publish on each system
 
-Push to a new repository on each system. Publish `main` on B and both `main`
-and `main-plus` on A. Push tags explicitly on each system with `git push <remote> --tags`.
-For future work, fast-forward A's `main` from B and merge it into `main-plus` on A.
-
-## Optional settings on B
-
-By default, the tool joins histories at cutover, keeps all file contents and
-prefixes project tags with their IDs, such as `api-v2.5.6`. Add flags to the
-build command in step 2 to change those defaults.
-
-| Goal | Add to the B command |
-| --- | --- |
-| [See other projects in historical checkouts](docs/migration.md#historical-checkouts) | `--history interleave` |
-| [Shrink or remove old files over 500 KB](docs/migration.md#large-files) | `--large-files shrink` or `--large-files remove` |
-| [Combine tags shared by all projects](docs/migration.md#release-tags) | `--combine-tags` |
-| [Carry forward earlier project versions](docs/migration.md#carry-forward) | `--tag-strategy carry-forward` |
-| [Use Semantic Versioning for carry-forward](docs/migration.md#version-ordering) | `--tag-strategy carry-forward --version-order semantic` |
-
-Preview carry-forward releases without migrating. Add `--version-order semantic`
-to preview that ordering.
+Create an empty repository on each system. Replace the destination paths
+below with your own and run each command on its indicated system.
 
 ```bash
-bash scripts/monorepo_init.sh analyze-tags --config config/repos.local
+# On B
+git -C migration-b/monorepo push --tags /srv/b/monorepo.git main
+
+# On A
+git -C migration-a/monorepo push --tags /srv/a/monorepo.git main main-plus
 ```
 
-[Migration reference](docs/migration.md) · [Troubleshooting](docs/migration.md#troubleshooting)
+For future updates, fast-forward A's `main` from B and merge it into `main-plus` on A.
+
+[Configuration and CLI options](docs/migration.md#configuration-files) ·
+[Pin the cutover](docs/migration.md#pin-the-cutover) ·
+[Troubleshooting](docs/migration.md#troubleshooting)

@@ -3,6 +3,7 @@
 /monorepo/
 /tmp/
 /config/*.local
+/config/*.local.json
 *.bundle
 *.log
 *.bak

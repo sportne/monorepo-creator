@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from git_tools import check, check_scratch, git, resolve, tag_objects
 import interleave
+import migration_config
 import release_tags
 import versions
 
@@ -48,14 +49,10 @@ def downstream_ref(value):
     return ref
 
 
-def projects(path):
+def projects(rows):
     result = {}
     folders = set()
-    for number, line in enumerate(path.read_text().splitlines(), 1):
-        fields = line.split()
-        if not fields or fields[0].startswith("#"):
-            continue
-        location = f"{path}:{number}"
+    for location, fields in rows:
         check(3 <= len(fields) <= 5, f"{location}: expected 3 to 5 fields")
         p = Project(*fields)
         for name in (p.key, p.folder):
@@ -356,8 +353,17 @@ def import_main(mono, incoming, config):
 def analyze_tags(config, args):
     """Preview B's selected histories without filtering or creating an output."""
     projects = {}
-    order = args.version_order or "components"
-    prefix = "v" if args.tag_prefix is None else args.tag_prefix
+    if hasattr(args, "combine_tag"):  # Preview the exact settings in a B file.
+        common, order, prefix = release_options(args, None)
+        requested = args.combine_tag
+        if not common and not requested:
+            print("Combined release tags are disabled.")
+            return
+        check(len(config) >= 2, "Combined tags require at least two projects")
+    else:
+        common, requested = True, []
+        order = args.version_order or "components"
+        prefix = "v" if args.tag_prefix is None else args.tag_prefix
     for key, project in sorted(config.items()):
         with tempfile.TemporaryDirectory() as scratch:
             repo = Path(scratch).resolve() / "source.git"
@@ -366,8 +372,11 @@ def analyze_tags(config, args):
             git(repo, "merge-base", "--is-ancestor", base, MAIN)
             names = [ref[len("refs/tags/"):] for ref in tag_names(repo, base)]
             projects[key] = versions.tag_commits(repo, names)
-    plan, skipped = versions.plan(projects, order, prefix)
-    versions.warn_ignored(skipped)
+    if order:
+        plan, skipped = versions.plan(projects, order, prefix, requested)
+        versions.warn_ignored(skipped)
+    else:
+        plan = release_tags.strict_plan({k: set(v) for k, v in projects.items()}, common, requested)
     print("Release", *projects, sep="\t")
     for name, sources in plan.items():
         print(name, *(sources.get(key, "-") for key in projects), sep="\t")
@@ -380,6 +389,12 @@ def release_options(args, shared):
         upstream = shared.get("tag_strategy", "strict")
         check(strategy in (None, upstream), "Tag strategy differs from B")
         strategy = upstream
+    if args.disable_automatic_tags:
+        # An explicit false in JSON overrides automatic selection, but A
+        # must still verify all existing releases against B's settings.
+        automatic = False
+        if not shared or "version_order" not in shared:
+            return False, None, None
     if strategy == "carry-forward" or args.version_order or args.tag_prefix is not None:
         check(strategy != "strict", "Version ordering and prefixes require carry-forward")
         if shared and shared.get("tag_strategy") == "carry-forward":
@@ -393,7 +408,7 @@ def release_options(args, shared):
 
 def migrate(args):
     isolate_git()
-    config = projects(args.config)
+    config = projects(args.project_rows)
     if args.role == "analyze-tags":
         return analyze_tags(config, args)
     output = args.output.resolve()
@@ -481,8 +496,12 @@ def migrate(args):
 
 
 def cli():
-    parser = argparse.ArgumentParser(description=__doc__)
-    roles = parser.add_subparsers(dest="role", required=True)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        usage="%(prog)s FILE.json | %(prog)s {b,a,analyze-tags} [options]",
+        epilog="Use a standalone JSON file, or analyze-tags FILE.json to preview B's releases. "
+               "See config/migration-b.example.json and config/migration-a.example.json.")
+    roles = parser.add_subparsers(dest="role", required=True, prog=parser.prog)
     b = roles.add_parser("b", help="Build main and a one-way transfer package")
     b.add_argument("--history", choices=["merge", "interleave"], default="merge",
                    help="Merge project histories (default) or interleave historical snapshots")
@@ -491,7 +510,8 @@ def cli():
     b.add_argument("--protect-tag", help="Also protect this tag in every project")
     a = roles.add_parser("a", help="Import B's main and merge local main-plus histories")
     a.add_argument("--input", type=Path, required=True, help="Local copy of B's transfer directory")
-    preview = roles.add_parser("analyze-tags", help="Preview carry-forward releases on B")
+    preview = roles.add_parser("analyze-tags", help="Preview release tags on B",
+                               epilog="Use analyze-tags FILE.json to preview a complete B config.")
     for role in (a, b, preview):
         role.add_argument("--config", type=Path, default=ROOT / "config/repos.conf")
         role.add_argument("--version-order", choices=["components", "semantic"],
@@ -508,7 +528,7 @@ def cli():
                           help="Combine this release (repeatable)")
         role.add_argument("--output", type=Path, required=True, help="A new directory")
     try:
-        migrate(parser.parse_args())
+        migrate(migration_config.parse_args(parser, sys.argv[1:]))
     except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         sys.exit(f"Migration stopped: {exc}")
 

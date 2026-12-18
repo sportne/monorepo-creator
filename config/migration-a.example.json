@@ -1,0 +1,26 @@
+{
+  "role": "a",
+  "input": "/incoming/v4",
+  "output": "../migration-a",
+  "combine_tags": null,
+  "combine_tag": [],
+  "tag_strategy": null,
+  "version_order": null,
+  "tag_prefix": null,
+  "projects": [
+    {
+      "id": "api",
+      "source": "/srv/a/api.git",
+      "folder": "api",
+      "shared_ref": "refs/heads/main",
+      "downstream_ref": "main-plus"
+    },
+    {
+      "id": "web",
+      "source": "/srv/a/web.git",
+      "folder": "web",
+      "shared_ref": "refs/heads/main",
+      "downstream_ref": "main-plus"
+    }
+  ]
+}

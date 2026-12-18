@@ -1,0 +1,27 @@
+{
+  "role": "b",
+  "output": "../migration-b",
+  "history": "interleave",
+  "large_files": "shrink",
+  "threshold_bytes": 500000,
+  "protect_tag": null,
+  "combine_tags": true,
+  "combine_tag": [],
+  "tag_strategy": "carry-forward",
+  "version_order": "components",
+  "tag_prefix": "v",
+  "projects": [
+    {
+      "id": "api",
+      "source": "/srv/b/api.git",
+      "folder": "api",
+      "shared_ref": "refs/heads/main"
+    },
+    {
+      "id": "web",
+      "source": "/srv/b/web.git",
+      "folder": "web",
+      "shared_ref": "refs/heads/main"
+    }
+  ]
+}

@@ -68,6 +68,16 @@ def carry_forward(records, common, requested, shared, order, prefix):
     return plan, ignored
 
 
+def strict_plan(membership, common, requested):
+    names = set(requested)
+    if common:
+        names.update(set.intersection(*membership.values()))
+    for name in sorted(names):
+        missing = [key for key, tags in membership.items() if name not in tags]
+        check(not missing, f"Cannot combine {name}: missing reachable tag in {', '.join(missing)}")
+    return {name: dict.fromkeys(membership, name) for name in sorted(names)}
+
+
 def combine(mono, records, common, requested, shared, order, prefix):
     """Verify B's releases and create only additional names in this output."""
     check(len(records) >= 2, "Combined tags require at least two projects")
@@ -81,10 +91,7 @@ def combine(mono, records, common, requested, shared, order, prefix):
         details.update(tag_strategy="carry-forward", version_order=order, tag_prefix=prefix,
                        release_sources=plan, ignored_tags=ignored)
     else:
-        names = set(requested) | set(inherited)
-        if common:
-            names.update(set.intersection(*membership.values()))
-        plan = {name: dict.fromkeys(records, name) for name in sorted(names)}
+        plan = strict_plan(membership, common, set(requested) | set(inherited))
     cache = {}
     releases = {}
     updates = []

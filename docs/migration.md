@@ -6,10 +6,61 @@ Run commands from the toolkit root. For help, run
 `bash scripts/monorepo_init.sh b --help`. Replace `b` with `a` or `analyze-tags`
 to see the options for that command.
 
+## Configuration files
+
+Copy the [B example](../config/migration-b.example.json) or
+[A example](../config/migration-a.example.json) to `config/migration.local.json`
+on the corresponding system. Git ignores `config/*.local.json`. Keep one file
+per system and pass its path as the only argument.
+
+```bash
+bash scripts/monorepo_init.sh config/migration.local.json
+```
+
+JSON keys follow the CLI names below with underscores in place of hyphens.
+Relative paths for local sources, input and output start at the JSON file's
+directory. Git URLs and SSH addresses such as `git@host:group/api.git` pass
+through unchanged.
+
+| Field | How to set it |
+| --- | --- |
+| `role` | `"b"` builds the package. `"a"` imports it. |
+| `projects` | One entry per repository with `id`, `source`, `folder`, optional `shared_ref` and, on A, optional `downstream_ref`. See [cutover settings](#pin-the-cutover). |
+| `output` | A directory that does not yet exist. Choose a fresh one for retries. |
+| `input` | A only. Directory containing B's `main.bundle` and `manifest.json`. |
+| `history` | B only. `"merge"` or `"interleave"`. |
+| `large_files`, `threshold_bytes`, `protect_tag` | B only. Choose `"keep"`, `"remove"` or `"shrink"`, a positive byte count and a tag name or `null` for no extra protection. |
+| `combine_tags` | `true` selects all eligible releases. `false` disables automatic selection. `null` on A inherits B's choice. A always retains B's tags. |
+| `combine_tag` | Use `[]` for no explicit requests. To select specific releases, set `combine_tags` to `false` and use a list such as `["v2.5.6", "v2.5.7"]`. |
+| `tag_strategy` | `"strict"` or `"carry-forward"`. Leave `null` on A to inherit B's strategy. |
+| `version_order`, `tag_prefix` | For carry-forward use `"components"` or `"semantic"` and `"v"`, `"V"` or `""`. Set both to `null` for strict matching or to inherit on A. |
+
+To preview B's release selections without writing migration output, run
+`bash scripts/monorepo_init.sh analyze-tags config/migration.local.json`.
+For a standalone carry-forward preview file, set `role` to `"analyze-tags"`
+and include only `projects`, `version_order` and `tag_prefix` alongside it.
+
+### Using flags instead
+
+The original commands still accept a whitespace-separated project list.
+Copy [repos.conf](../config/repos.conf) to `config/repos.local` and edit it
+separately on each system. The examples below use this format.
+
+```bash
+# On B
+bash scripts/monorepo_init.sh b --config config/repos.local --output migration-b
+
+# On A, after transfer
+bash scripts/monorepo_init.sh a --config config/repos.local --input /incoming/v4 --output migration-a
+```
+
 ## Pin the cutover
 
 Use a shared tag to freeze the last upstream commit for the new major version.
 Pin A's private branch separately if later maintenance merges might reach it.
+In JSON, set `"shared_ref": "refs/tags/v4-cutover"` on both systems and
+`"downstream_ref": "refs/tags/v4-cutover-plus"` on A. The following project
+lists show the equivalent settings for the flag-based commands.
 
 **B's config**
 
@@ -30,7 +81,7 @@ web     /srv/a/web.git    web      refs/heads/main        -
 | Field | Rules |
 | --- | --- |
 | ID and folder | Each must be unique. Use letters, digits, underscores, dots and hyphens. Start with a letter, digit or underscore. Folders are top-level directories. |
-| Source | Path or Git URL accessible on that system. Whitespace separates fields, so paths cannot contain spaces. |
+| Source | Path or Git URL accessible on that system. Use JSON for local paths containing spaces. |
 | Shared ref | `refs/heads/main` (default) or `refs/tags/<name>`. A shared tag must identify the same commit on both systems and be reachable from `main`. |
 | Downstream ref | On A only. Use a local branch (default `main-plus`), `refs/tags/<name>`, a full 40-character commit ID or `-` to skip private history. |
 
@@ -167,8 +218,8 @@ including omitted projects, before adding private releases.
 | Symptom | What to do |
 | --- | --- |
 | Output directory already exists | Choose a fresh path for each retry. |
-| A includes upstream history beyond cutover | Pin an earlier A-local ref in column five and reuse B's package. |
-| Source merge conflict | In a separate A-local clone, merge B's pinned commit into a temporary branch based on the selected private tip. Resolve the conflict and select that branch in column five. |
+| A includes upstream history beyond cutover | Pin an earlier A-local `downstream_ref` (column five in the list) and reuse B's package. |
+| Source merge conflict | In a separate A-local clone, merge B's pinned commit into a temporary branch based on the selected private tip. Resolve the conflict and set `downstream_ref` to that branch. |
 | Checksum mismatch | Transfer both files again from the same verified B output over a trusted channel. The checksum detects corruption but cannot authenticate the sender. |
 | Shared history or tag mismatch | Compare toolkit and Git versions, project settings, mirror history and tag targets on both systems. Keep B's package unchanged. |
 
