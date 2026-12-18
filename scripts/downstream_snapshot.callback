@@ -1,0 +1,11 @@
+# Body of git-filter-repo's commit callback. These are complete source trees
+# in the disposable bare clone. Only A-private commits can appear in this map.
+if 'local_trees' not in globals():
+    import json
+    globals()['local_trees'] = json.loads(os.environ['MIGRATION_LOCAL_TREES'])
+
+tree = local_trees.get(commit.original_id.decode())
+if tree:
+    folder = os.fsencode(os.environ['MIGRATION_FOLDER'])
+    commit.file_changes = [FileChange(b'DELETEALL'),
+                           FileChange(b'M', folder, tree.encode(), b'040000')]

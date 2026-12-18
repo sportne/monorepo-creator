@@ -13,6 +13,7 @@ from dataclasses import dataclass
 ROOT = Path(__file__).resolve().parents[1]
 FILTER = ROOT / "3rd-party/git-filter-repo.py"
 CALLBACK = ROOT / "scripts/large_files.callback"
+SNAPSHOT_CALLBACK = ROOT / "scripts/downstream_snapshot.callback"
 MAIN = "refs/heads/main"
 PLUS = "refs/heads/main-plus"
 
@@ -124,7 +125,37 @@ def select_history(repo, base, plus):
     return tags
 
 
-def rewrite(repo, project, policy, protected):
+def shared_cleanup_overlap(repo, base, plus, protected, limit):
+    """Find large files at A's tip that B's policy cleans in shared history."""
+    entries = subprocess.check_output(["git", "ls-tree", "-rlz", plus], cwd=repo)
+    candidates = {}
+    for entry in entries.split(b"\0"):
+        if not entry:
+            continue
+        metadata, path = entry.split(b"\t", 1)
+        mode, _, oid, size = metadata.split()
+        if mode in (b"100644", b"100755") and int(size) > limit:
+            candidates.setdefault(oid.decode(), []).append(os.fsdecode(path))
+    for tip in protected:
+        for oid in git(repo, "ls-tree", "-r", "--format=%(objectname)", tip).splitlines():
+            candidates.pop(oid, None)
+    if not candidates:
+        return {}
+
+    # Match by content, even if A renamed or copied a file. Stream object IDs
+    # to avoid holding the full legacy object inventory in memory.
+    overlap = {}
+    with subprocess.Popen(["git", "rev-list", "--objects", "--no-object-names", base],
+                          cwd=repo, stdout=subprocess.PIPE, text=True) as proc:
+        for line in proc.stdout:
+            oid = line.rstrip()
+            if oid in candidates:
+                overlap[oid] = candidates[oid]
+        check(proc.wait() == 0, "Could not inspect shared history for cleanup")
+    return overlap
+
+
+def rewrite(repo, project, policy, protected, overlap, local_trees):
     check_scratch(repo, bare=True)
     # Preserve merge topology and avoid context-dependent rewriting of abbreviated
     # commit IDs embedded in messages when A has additional objects.
@@ -143,6 +174,14 @@ def rewrite(repo, project, policy, protected):
                    MIGRATION_LIMIT=str(policy["bytes"]),
                    MIGRATION_ACTION=policy["action"])
         args.extend(["--file-info-callback", str(CALLBACK)])
+        if overlap:
+            # A's local protections must never change a shared commit.
+            ids = set(keep.read_text().splitlines()).difference(overlap)
+            keep.write_text("\n".join(sorted(ids)))
+        if local_trees:
+            env.update(MIGRATION_LOCAL_TREES=json.dumps(local_trees),
+                       MIGRATION_FOLDER=project.folder)
+            args.extend(["--commit-callback", str(SNAPSHOT_CALLBACK)])
     subprocess.run(args, cwd=repo, env=env, check=True)
     lines = (repo / "filter-repo/commit-map").read_text().splitlines()
     changed = [int(line) for line in sizes.read_text().splitlines()] if sizes.exists() else []
@@ -194,26 +233,58 @@ def prepare(repo, p, policy, shared):
         protected.append(tag)
 
     expected = tree(repo, base)
+    overlap = {}
+    local_trees = {}
+    integration = None
+    if shared:
+        originals = set(git(repo, "rev-list", base).splitlines())
+        check(originals == shared["commits"].keys(),
+              f"{p.key}: B's commit map does not cover exactly the shared history")
     if plus:
         # Compute the expected result BEFORE cleanup. A filtered merge must never
         # silently resolve a conflict or change the result of the original merge.
         expected = git(repo, "merge-tree", "--write-tree", base, plus).splitlines()[0]
-        protected.append(plus)
+        if policy["action"] != "keep":
+            overlap = shared_cleanup_overlap(repo, base, plus, protected, policy["bytes"])
+        # A reference that is itself a shared ancestor must retain B's ID.
+        if plus not in shared["commits"]:
+            protected.append(plus)
+            if overlap:
+                # Preserve the original A-only snapshot, including files it
+                # inherited from an ancestor that was subsequently cleaned.
+                local_trees[plus] = tree(repo, plus)
+                if git(repo, "merge-base", base, plus) != base:
+                    # Re-merging against a removed or replaced merge base can
+                    # invent a conflict or resurrect stale files. Record Git's
+                    # clean, unfiltered merge in this disposable clone instead.
+                    integration = git(repo, "commit-tree", expected, "-p", plus, "-p", base,
+                                      "-m", f"Merge upstream cutover into {p.key} on A")
+                    local_trees[integration] = expected
     snapshots = {tip: tree(repo, tip) for tip in protected}
-    tags = select_history(repo, base, plus)
-    mapping, stats = rewrite(repo, p, policy, protected)
+    tags = select_history(repo, base, integration or plus)
+    mapping, stats = rewrite(repo, p, policy, protected, overlap, local_trees)
     expected_tags = {"refs/tags/" + p.key + "-" + ref[len("refs/tags/"):] for ref in tags}
     check(set(tag_objects(repo)) == expected_tags, f"{p.key}: tag set changed during filtering")
     if shared:
         check(mapping.get(base) == shared["filtered"] and
               all(mapping.get(old) == new for old, new in shared["commits"].items()),
-              f"{p.key}: shared history differs from B. Check the filter version and "
-              "protected blobs. Retry both migrations with --large-files keep if needed.")
+              f"{p.key}: shared history differs from B. Check the toolkit and source history.")
     for old, original in snapshots.items():
         verify_folder(repo, mapping[old], p.folder, original)
-    return dict(folder=p.folder, ref=p.ref, source=base, filtered=resolve(repo, MAIN),
-                commits=mapping, plus=plus, expected_tree=expected, base_tree=snapshots[base],
-                protected_tag=tag, cleanup=stats)
+    record = dict(folder=p.folder, ref=p.ref, source=base, filtered=resolve(repo, MAIN),
+                  commits=mapping, plus=plus, expected_tree=expected, base_tree=snapshots[base],
+                  protected_tag=tag, cleanup=stats)
+    if integration:
+        record["integration"] = mapping.pop(integration)
+        verify_folder(repo, record["integration"], p.folder, expected)
+    if overlap:
+        record["cleanup_overlap"] = overlap
+        for oid, paths in sorted(overlap.items()):
+            print(f"WARNING: {p.key}: A's selection uses {paths!r} ({oid}) cleaned by B "
+                  f"({policy['action']}). Keeping B's history and the original merge result "
+                  "on A. See cleanup_overlap in local-report.json.",
+                  file=sys.stderr)
+    return record
 
 
 def verify_folder(repo, commit, folder, expected):
