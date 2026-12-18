@@ -9,25 +9,27 @@ if not value.data:
         value.data['protected'] = set(source.read().split())
     value.data['limit'] = int(os.environ['MIGRATION_LIMIT'])
     value.data['action'] = os.environ['MIGRATION_ACTION']
-    value.data['replacements'] = {}
+    value.data['markers'] = {}
 
 if blob_id in value.data['protected']:
     return filename, mode, blob_id
 
-replacements = value.data['replacements']
-if blob_id not in replacements:
+# One blob can appear under several names. Count it once, but give each name
+# its own marker.
+markers = value.data['markers'].get(blob_id)
+if markers is None:
     size = value.get_size_by_identifier(blob_id)
     if size <= value.data['limit']:
         return filename, mode, blob_id
     with open(os.environ['MIGRATION_SIZES'], 'a') as sizes:
         print(size, file=sizes)
-    if value.data['action'] == 'remove':
-        replacements[blob_id] = None
-    else:
-        note = b'Historical file omitted: git blob %s (%d bytes)\n' % (blob_id, size)
-        replacements[blob_id] = value.insert_file_with_contents(note)
+    markers = value.data['markers'][blob_id] = {'size': size}
 
-replacement = replacements[blob_id]
-if replacement is None:
+if value.data['action'] == 'remove':
     return filename, None, blob_id
-return filename, mode, replacement
+
+name = filename.rsplit(b'/', 1)[-1]
+if name not in markers:
+    note = b'Historical file omitted: %s (%d bytes, git blob %s)\n' % (name, markers['size'], blob_id)
+    markers[name] = value.insert_file_with_contents(note)
+return filename, mode, markers[name]

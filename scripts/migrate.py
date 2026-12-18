@@ -1,5 +1,6 @@
 """One-time migration. All destructive Git operations run in disposable clones."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -39,6 +40,22 @@ def isolate_git():
     # Clear them once for the CLI, including filter-repo and its children.
     for key in git(None, "rev-parse", "--local-env-vars").splitlines():
         os.environ.pop(key, None)
+    # These reach every Git process, including those run by filter-repo.
+    settings = {
+        # A user's hooks must not veto or react to commits in disposable clones.
+        "core.hooksPath": os.devnull,
+        # Old commits can have malformed dates that Git rewrites faithfully.
+        # They cannot be repaired here without altering history. Corruption and
+        # all other fsck errors still stop the migration.
+        "fsck.badTimezone": "warn",
+        "fsck.zeroPaddedDate": "warn",
+    }
+    os.environ["GIT_CONFIG_COUNT"] = str(len(settings))
+    for i, (key, value) in enumerate(settings.items()):
+        os.environ[f"GIT_CONFIG_KEY_{i}"] = key
+        os.environ[f"GIT_CONFIG_VALUE_{i}"] = value
+    # The scratch repositories have no remote to download LFS objects from.
+    os.environ["GIT_LFS_SKIP_SMUDGE"] = "1"
 
 
 def downstream_ref(value):
@@ -190,6 +207,26 @@ def clone_source(repo, p):
           f"{p.key}: full source history required")
 
 
+def check_submodules(repo, p, *tips):
+    """Git reads .gitmodules only at the root, so moved submodules cannot work."""
+    # A combined diff lists a merge's entry only if it differs from every parent,
+    # so any submodule appears in the commit that introduced it.
+    args = ["git", "-c", "log.showRoot=true", "-c", "log.showSignature=false", "log",
+            "--format=%H", "--raw", "-c", "--no-renames", "--ignore-submodules=none", *tips, "--"]
+    with subprocess.Popen(args, cwd=repo, stdout=subprocess.PIPE) as proc:
+        for line in proc.stdout:
+            if not line.startswith(b":"):
+                commit = line.strip() or commit
+                continue
+            metadata, _, path = line.rstrip(b"\n").partition(b"\t")
+            # One mode per parent, then the mode in this commit.
+            if metadata.split()[metadata.count(b":")] == b"160000":
+                proc.kill()
+                raise ValueError(f"{p.key}: submodules are not supported. Commit {commit.decode()} "
+                                 f"contains one at {os.fsdecode(path)}")
+        check(proc.wait() == 0, f"{p.key}: could not inspect history for submodules")
+
+
 def prepare(repo, p, policy, shared, interleaved, versioned):
     clone_source(repo, p)
     plus = None
@@ -202,6 +239,7 @@ def prepare(repo, p, policy, shared, interleaved, versioned):
         base = resolve(repo, p.ref)
         if p.ref != MAIN:
             git(repo, "merge-base", "--is-ancestor", base, MAIN)
+    check_submodules(repo, p, base, *([plus] if plus else []))
 
     tag = None
     protected = [base]
@@ -229,19 +267,17 @@ def prepare(repo, p, policy, shared, interleaved, versioned):
         # A reference that is itself a shared ancestor must retain B's ID.
         if plus not in shared["commits"]:
             protected.append(plus)
-            if overlap or interleaved:
-                # Preserve the original A-only snapshot, including files it
-                # inherited from an ancestor that was subsequently cleaned.
-                # Interleaving also needs the complete merged tree in staging,
-                # including any new blobs created by Git's content merge.
-                local_trees[plus] = tree(repo, plus)
-                if git(repo, "merge-base", base, plus) != base:
-                    # Re-merging against a removed or replaced merge base can
-                    # invent a conflict or resurrect stale files. Record Git's
-                    # clean, unfiltered merge in this disposable clone instead.
-                    integration = git(repo, "commit-tree", expected, "-p", plus, "-p", base,
-                                      "-m", f"Merge upstream cutover into {p.key} on A")
-                    local_trees[integration] = expected
+            # Preserve the original A-only snapshot, including files it
+            # inherited from an ancestor that was subsequently cleaned.
+            local_trees[plus] = tree(repo, plus)
+            if git(repo, "merge-base", base, plus) != base:
+                # Merging again in the monorepo can invent a conflict. Cleanup
+                # may have replaced the merge base, and Git may mistake code
+                # moved between projects for a renamed directory. Record the
+                # clean merge of the unfiltered sources here instead.
+                integration = git(repo, "commit-tree", expected, "-p", plus, "-p", base,
+                                  "-m", f"Merge upstream cutover into {p.key} on A")
+                local_trees[integration] = expected
     snapshots = {tip: tree(repo, tip) for tip in protected}
     tags = select_history(repo, base, integration or plus)
     names = {ref[len("refs/tags/"):] for ref in tags}
@@ -370,6 +406,7 @@ def analyze_tags(config, args):
             clone_source(repo, project)
             base = resolve(repo, project.ref)
             git(repo, "merge-base", "--is-ancestor", base, MAIN)
+            check_submodules(repo, project, base)
             names = [ref[len("refs/tags/"):] for ref in tag_names(repo, base)]
             projects[key] = versions.tag_commits(repo, names)
     if order:
@@ -406,16 +443,30 @@ def release_options(args, shared):
     return automatic or (args.tag_strategy == "strict" and not args.combine_tag), None, None
 
 
+@contextmanager
+def new_output(output):
+    """Work inside a new directory, and free its name for a retry on failure."""
+    output.mkdir(parents=True, exist_ok=False)
+    try:
+        with tempfile.TemporaryDirectory(dir=output) as scratch:
+            yield Path(scratch)
+    except BaseException:
+        try:
+            output.rmdir()  # Succeeds only when empty.
+        except OSError:
+            pass
+        raise
+
+
 def migrate(args):
     isolate_git()
     config = projects(args.project_rows)
     if args.role == "analyze-tags":
         return analyze_tags(config, args)
     output = args.output.resolve()
-    output.mkdir(parents=True, exist_ok=False)
     downstream = args.role == "a"
-    with tempfile.TemporaryDirectory(dir=output) as scratch:
-        mono = Path(scratch) / "monorepo"
+    with new_output(output) as scratch:
+        mono = scratch / "monorepo"
         git(None, "init", "-q", "-b", "main", str(mono))
         shared = import_main(mono, args.input.resolve(), config) if downstream else None
         if downstream:
@@ -430,9 +481,10 @@ def migrate(args):
         inherited = shared.get("combined_tags", {}) if downstream else {}
         common, order, prefix = release_options(args, shared)
         combining = bool(common or args.combine_tag or inherited or order)
+        check(not combining or len(config) >= 2, "Combined tags require at least two projects")
         if downstream:
             imported_tags = tag_objects(mono)
-        stage = Path(scratch) / "interleaved.git"
+        stage = scratch / "interleaved.git"
         records = {}
         for i, (key, project) in enumerate(config.items()):
             print(f"Processing {key} into {project.folder}/", flush=True)
@@ -481,9 +533,9 @@ def migrate(args):
                 report.update(version=3, history="interleave" if interleaved else "merge")
         if downstream:
             report["main_plus"] = resolve(mono, PLUS)
-            destination = output / "local-report.json"
+            result = destination = scratch / "local-report.json"
         else:
-            transfer = output / "transfer"
+            result = transfer = scratch / "transfer"
             transfer.mkdir()
             bundle = transfer / "main.bundle"
             git(mono, "bundle", "create", str(bundle), MAIN, "--tags")
@@ -491,7 +543,8 @@ def migrate(args):
             report["sha256"] = sha256(bundle)
             destination = transfer / "manifest.json"
         destination.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
-        mono.rename(output / "monorepo")
+        result.rename(output / result.name)
+        mono.rename(output / mono.name)
     print(f"Verified {output / 'monorepo'} (main {main})")
 
 
