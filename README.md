@@ -106,17 +106,35 @@ It applies to regular files of any extension, including JARs, archives and data
 files. Symlinks and submodule entries are excluded. Git LFS pointers are small
 Git files. This tool does not transfer external LFS objects or submodule repos.
 
-Protection follows file **content**, even across renames. The selected B snapshot
-and A's selected snapshot retain their exact contents. An older version of a
-file can be cleaned even if the path still exists. To preserve one more snapshot
+Protection follows file **content**, even across renames. B's selected snapshot
+and the selected A-only commit retain their exact contents. An older version
+of a file can be cleaned even if the path still exists. To preserve one more snapshot
 while migrating from `main`, add `--protect-tag v3-release` on B. The tag must
 exist in every project, be an ancestor of the selected commit, and resolve to
 the same commit on A. Other historical tags can point to cleaned snapshots.
 Build old releases from the legacy repositories.
 
-If A still needs a blob that B cleaned from shared history, A stops on the
-commit-map mismatch. For a cutover where this is possible, use `keep` or a
-prearranged protected tag on B. Never send A's blob IDs or reports back to B.
+### When A still uses a file that B cleaned
+
+A prints a **warning and continues**. The warning names the project, local
+paths, original blob ID and cleanup action. These details are also recorded in
+`projects.<id>.cleanup_overlap` in A's `local-report.json`. Keep the log and
+report on A. No return transfer or new export from B is needed.
+
+For example, suppose B replaced an old JAR and then removed its historical
+contents. A copied the old JAR to a private path. B's rewritten commits and
+shared tags stay identical on A. The private copy keeps its original bytes.
+If A simply inherited the old JAR at its original path, the ordinary merge
+result applies there, including B's replacement or deletion.
+
+The importer computes the merge on the original files before filtering. When
+an affected A-only tip has diverged from the cutover, the importer records that
+clean merge in a temporary clone on A, preserving both parents. The selected
+A-only commit remains intact even if that keeps some large objects on A.
+If the selected ref is itself a shared ancestor, it keeps B's cleaned history.
+
+An actual source merge conflict, an incomplete or inconsistent shared commit
+map, or a different final directory tree still stops the migration.
 
 ### Transfer from B to A
 

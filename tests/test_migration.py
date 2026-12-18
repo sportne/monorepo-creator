@@ -73,6 +73,7 @@ class Migration(unittest.TestCase):
             args.extend(["--input", self.root / "out-b/transfer"])
         result = subprocess.run(args, cwd=self.root, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True)
+        self.log = result.stdout
         if failure:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(failure, result.stdout)
@@ -242,12 +243,129 @@ class Migration(unittest.TestCase):
         git(self.a, "tag", "-f", "cut", "main~1")
         self.run_tool("a", failure="shared tag does not match")
 
-    def test_private_reuse_of_removed_shared_blob_stops(self):
-        (self.a / "private-copy").write_bytes(b"j" * 500_001)
+    def check_shared(self, up, down):
+        transfer = up.parent / "transfer"
+        manifest = json.loads((transfer / "manifest.json").read_text())
+        report = json.loads((down.parent / "local-report.json").read_text())
+        shared = manifest["projects"]["x"]["commits"]
+        local = report["projects"]["x"]
+        self.assertEqual({oid: local["commits"][oid] for oid in shared}, shared)
+        self.assertEqual(git(up, "rev-parse", "main"), git(down, "rev-parse", "main"))
+        git(down, "merge-base", "--is-ancestor", "main", "main-plus")
+        self.assertFalse((down.parent / "transfer").exists())
+        self.assertNotIn("cleanup_overlap", manifest["projects"]["x"])
+        return local
+
+    def test_local_copy_of_cleaned_blob_survives_and_next_bundle_merges(self):
+        # A keeps an old shared JAR at two new paths, after taking B's cutover.
+        git(self.a, "merge", "-q", "--no-edit", "main")
+        payload = b"j" * 500_001
+        for path in ("private-copy", "second copy.jar"):
+            (self.a / path).write_bytes(payload)
         commit(self.a, "reuse shared artifact")
-        self.run_tool("b", "--large-files", "remove")
-        self.run_tool("a", failure="shared history differs")
+        git(self.a, "tag", "-am", "A release", "cut-plus")
+        self.config("a", self.a, plus="refs/tags/cut-plus")
+        old = git(self.a, "rev-parse", "old:lib.jar").decode()
+        up = self.run_tool("b", "--large-files", "remove")
+        self.assertNotIn("WARNING:", self.log)
+        self.assertFalse(git(up, "ls-tree", "-r", "x-old"))
+        self.assertNotIn(old.encode(), git(up, "rev-list", "--objects", "--all"))
+        down = self.run_tool("a")
+        self.assertIn("WARNING: x:", self.log)
+        self.assertIn("private-copy", self.log)
+        record = self.check_shared(up, down)
+        self.assertEqual(record["cleanup_overlap"][old], ["private-copy", "second copy.jar"])
+        self.assertEqual(git(down, "show", "x-cut-plus:src/private-copy"), payload)
+        self.assertFalse(git(down, "ls-tree", "-r", "x-old"))
+        self.assertNotIn(old.encode(), git(down, "rev-list", "--objects", "main"))
+
+        # Normal post-migration development on B still reaches A by bundle only.
+        (up / "src/upstream").write_text("next version")
+        commit(up, "upstream release")
+        update = self.root / "update.bundle"
+        git(up, "bundle", "create", update, "main~1..refs/heads/main")
+        git(down, "fetch", "-q", "--no-tags", update, "refs/heads/main:refs/heads/main")
+        git(down, "merge", "-q", "--no-edit", "main")
+        self.assertEqual(git(up, "rev-parse", "main"), git(down, "rev-parse", "main"))
+        self.assertEqual((down / "src/upstream").read_text(), "next version")
+        self.assertEqual((down / "src/private-copy").read_bytes(), payload)
+        self.assertEqual((down / "src/second copy.jar").read_bytes(), payload)
+
+    def check_lagging_cutover(self, action):
+        # A inherited two files. B has since updated one and deleted the other.
+        git(self.a, "switch", "-qc", "lagging", "old")
+        (self.a / "private").write_text("A local")
+        (self.a / "copied.jar").write_bytes(b"j" * 500_001)
+        commit(self.a, "private change on a lagging branch")
+        git(self.a, "tag", "lagging-tip")
+        self.config("a", self.a, plus="lagging")
+        original = git(self.a, "show-ref")
+        up = self.run_tool("b", "--large-files", action)
+        down = self.run_tool("a")
+        self.assertIn("WARNING: x:", self.log)
+        self.assertIn("lib.jar", self.log)
+        self.assertIn("asset.dat", self.log)
+        record = self.check_shared(up, down)
+        self.assertEqual(len(record["cleanup_overlap"]), 2)
+        self.assertEqual(git(self.a, "show-ref"), original)
+        self.assertEqual(git(down, "rev-parse", "x-lagging-tip:src"),
+                         git(self.a, "rev-parse", "lagging^{tree}"))
+        self.assertEqual(git(down, "rev-parse", "x-old"), git(up, "rev-parse", "x-old"))
+        if action == "shrink":
+            self.assertIn(b"Historical file omitted", git(down, "show", "x-old:src/lib.jar"))
+        else:
+            self.assertFalse(git(down, "ls-tree", "-r", "x-old"))
+        self.assertEqual((down / "src/private").read_text(), "A local")
+        self.assertEqual((down / "src/copied.jar").read_bytes(), b"j" * 500_001)
+        self.assertEqual((down / "src/lib.jar").read_bytes(), b"n" * 500_001)
+        self.assertFalse((down / "src/asset.dat").exists())
+
+    def test_shrink_with_lagging_cutover(self):
+        self.check_lagging_cutover("shrink")
+
+    def test_remove_with_lagging_cutover(self):
+        self.check_lagging_cutover("remove")
+
+    def test_shared_only_ancestor_remains_cleaned(self):
+        self.config("a", self.a, plus="refs/tags/old")
+        up = self.run_tool("b", "--large-files", "remove")
+        down = self.run_tool("a")
+        self.assertIn("WARNING: x:", self.log)
+        self.check_shared(up, down)
+        self.assertEqual(git(down, "rev-parse", "main-plus"), git(down, "rev-parse", "main"))
+        self.assertFalse(git(down, "ls-tree", "-r", "x-old"))
+
+    def test_incomplete_shared_map_stops_even_with_overlap(self):
+        (self.a / "copy").write_bytes(b"j" * 500_001)
+        commit(self.a, "reuse old artifact")
+        up = self.run_tool("b", "--large-files", "remove")
+        path = up.parent / "transfer/manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["projects"]["x"]["commits"].pop(git(self.b, "rev-parse", "old").decode())
+        path.write_text(json.dumps(manifest))
+        self.run_tool("a", failure="commit map does not cover")
         self.assertFalse((self.root / "out-a/monorepo").exists())
+
+    def test_overlap_does_not_hide_source_conflict(self):
+        git(self.a, "switch", "-qc", "conflict", "old")
+        (self.a / "copied.jar").write_bytes(b"j" * 500_001)
+        (self.a / "lib.jar").write_bytes(b"local replacement")
+        commit(self.a, "modify the same artifact as B")
+        self.config("a", self.a, plus="conflict")
+        self.run_tool("b", "--large-files", "remove")
+        self.run_tool("a", failure="merge-tree failed")
+        self.assertFalse((self.root / "out-a/monorepo").exists())
+
+    def test_protected_shared_file_needs_no_warning(self):
+        (self.a / "copy").write_bytes(b"j" * 500_001)
+        commit(self.a, "keep protected copy")
+        up = self.run_tool("b", "--large-files", "shrink", "--protect-tag", "old")
+        down = self.run_tool("a")
+        self.assertNotIn("WARNING:", self.log)
+        record = self.check_shared(up, down)
+        self.assertNotIn("cleanup_overlap", record)
+        self.assertEqual(git(down, "show", "x-old:src/lib.jar"), b"j" * 500_001)
+        self.assertEqual((down / "src/copy").read_bytes(), b"j" * 500_001)
 
     def test_bundle_checksum(self):
         up = self.run_tool("b")
