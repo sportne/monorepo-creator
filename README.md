@@ -127,7 +127,7 @@ developed projects built together at every point.
   main-line snapshots where available. A lagging project keeps its own version
   until it takes an upstream merge. A separate merge joins histories when
   needed, and a final merge brings in outstanding cutover changes.
-- A verifies every shared commit ID against B's version 2 manifest before
+- A verifies every shared commit ID against B's manifest before
   importing the private history. Checking out a B hash on A always shows B's
   snapshot. Only A's private hashes can include A-only changes.
 
@@ -151,7 +151,8 @@ By default the migration keeps individual project tags such as
 `api-v2.1.2` and `web-v2.1.2`. If those projects released together, add
 `--combine-tag v2.1.2` to create a third tag, `v2.1.2`. Repeat the option
 for other releases, or use `--combine-tags` to combine **all** tag names
-shared by every configured project. Both history strategies support this.
+shared by every configured project. This is the default `strict` strategy.
+Both merge and interleaved histories also support carry-forward releases below.
 
 ```bash
 bash scripts/monorepo_init.sh b --config config/repos.local --output migration-b \
@@ -168,8 +169,8 @@ example with `git push <remote> --tags`, since a branch push alone can omit
 these snapshots.
 
 - At least two projects must be configured. Only commit tags reachable from
-  the selected histories qualify. Automatic mode skips incomplete releases.
-  An explicitly requested tag missing from a project stops the migration.
+  the selected histories qualify. In strict mode, automatic selection skips
+  incomplete releases and an explicit tag must exist in every project.
   Name collisions also stop the migration.
 - Cleanup still applies. To retain the original bytes of a particular shared
   release, use `--protect-tag v2.1.2` alongside `--combine-tag v2.1.2` on B.
@@ -181,6 +182,73 @@ these snapshots.
   to select just that additional release. B's releases always stay in place.
 - The `combined_tags` map in the manifest and local report lists release names
   and commit IDs. A-only releases stay on A.
+
+### Carry forward earlier versions
+
+When projects have different release schedules, add `--tag-strategy carry-forward`
+on **B**. Each distinct recognized version from any project becomes a combined
+release. Each project contributes its exact version or its highest earlier
+version, even across minor or major version boundaries. A project with no
+eligible version yet is absent. Untagged changes never fill a gap.
+
+| Combined release | API source | Web source |
+| --- | --- | --- |
+| `v2.5.3` | `2.5.3` | Absent |
+| `v2.5.4` | `2.5.3` | `V2.5.4` |
+| `v2.5.6` | `v2.5.6` | `V2.5.4` |
+
+Preview the selection on B before migrating. The preview uses temporary
+clones at the configured cutovers and prints a tab-separated table. A dash
+means the project has no eligible tag. It creates no migration output.
+
+```bash
+bash scripts/monorepo_init.sh analyze-tags --config config/repos.local
+bash scripts/monorepo_init.sh b --config config/repos.local --output migration-b \
+  --history interleave --combine-tags --tag-strategy carry-forward
+```
+
+Use `--combine-tag v2.5.6` in place of `--combine-tags` to select specific
+releases. At least one project must have each requested version. Selecting
+carry-forward or a version option alone enables automatic combination.
+
+#### Version ordering
+
+Both the preview and migration accept `--version-order`. They ignore one
+leading `v` or `V` and keep the original project tag spelling. Combined
+releases default to a lowercase `v`. Use `--tag-prefix V` or `--tag-prefix ''`
+to change or omit that prefix.
+
+- **`components` (default)** splits on dots and hyphens. The first component
+  must be numeric. Subsequent components can contain ASCII letters and digits.
+  Compare from left to right until one differs. Numbers sort numerically,
+  before text. Text sorts alphabetically without regard to case. A shorter
+  matching sequence sorts first. There is no fixed component count.
+- **`semantic`** uses [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
+  It requires major, minor and patch numbers, sorts prereleases before the
+  corresponding release, and ignores build metadata for ordering and combined
+  names. Run `analyze-tags --version-order semantic` to see which tags qualify.
+
+For example, component ordering places `2.1.0.1.2.21.0-sprint-55` after
+`2.1.0.1.2.21.0-sprint-9` and before `2.1.0.1.2.21.1`. It puts `2.5.6-rc.1`
+after `2.5.6`. Semantic ordering puts that release candidate first.
+
+Unrecognized tags remain available as individual project tags and appear
+in the skipped-tag report. Equivalent tags in one project must point to the
+same original commit. Conflicting aliases stop the run. The importer chooses
+the lexicographically first equivalent spelling in each project.
+
+#### Carry-forward on A
+
+Use the normal import command. A reads B's version 3 manifest, verifies B's
+tag inventory and reuses B's exact release selections, including omissions.
+A private tag can contribute to new local releases without changing an existing
+B release. A rejects conflicting version settings. The manifest and A's local
+report record the source tag for each participating project in `release_sources`
+and excluded names in `ignored_tags`.
+
+Cleanup applies to the selected project snapshots. `--protect-tag` still
+requires the same literal tag name in every project. Use `--large-files keep`
+when every carried-forward file must retain its original bytes.
 
 ### Optional historical file cleanup
 
