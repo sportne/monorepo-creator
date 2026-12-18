@@ -14,6 +14,7 @@ and never pushes.
 
 Use the same toolkit revision and Git version on both systems. You'll need
 Bash, Python 3.9+, Git 2.38+, a configured Git identity and full SHA-1 histories.
+[Submodules are not supported](docs/migration.md#submodules), even in old commits.
 Run the commands below from the toolkit root.
 
 ## 1. Build on B
@@ -87,6 +88,8 @@ git -C migration-b/monorepo push --tags /srv/b/monorepo.git main
 # On A
 git -C migration-a/monorepo push --tags /srv/a/monorepo.git main main-plus
 ```
+
+If any project uses Git LFS, [copy its objects](docs/migration.md#git-lfs) before pushing.
 
 For future updates, fast-forward A's `main` from B and merge it into `main-plus` on A.
 

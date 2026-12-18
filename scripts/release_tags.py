@@ -80,7 +80,6 @@ def strict_plan(membership, common, requested):
 
 def combine(mono, records, common, requested, shared, order, prefix):
     """Verify B's releases and create only additional names in this output."""
-    check(len(records) >= 2, "Combined tags require at least two projects")
     inherited = shared.get("combined_tags", {}) if shared else {}
     check(isinstance(inherited, dict), "Invalid combined tag map")
     existing = tag_objects(mono)

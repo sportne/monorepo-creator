@@ -26,7 +26,7 @@ through unchanged.
 | --- | --- |
 | `role` | `"b"` builds the package. `"a"` imports it. |
 | `projects` | One entry per repository with `id`, `source`, `folder`, optional `shared_ref` and, on A, optional `downstream_ref`. See [cutover settings](#pin-the-cutover). |
-| `output` | A directory that does not yet exist. Choose a fresh one for retries. |
+| `output` | A directory that does not yet exist. A failed run removes it, so you can retry with the same path. |
 | `input` | A only. Directory containing B's `main.bundle` and `manifest.json`. |
 | `history` | B only. `"merge"` or `"interleave"`. |
 | `large_files`, `threshold_bytes`, `protect_tag` | B only. Choose `"keep"`, `"remove"` or `"shrink"`, a positive byte count and a tag name or `null` for no extra protection. |
@@ -37,6 +37,7 @@ through unchanged.
 
 To preview B's release selections without writing migration output, run
 `bash scripts/monorepo_init.sh analyze-tags config/migration.local.json`.
+The preview also stops if B's histories contain submodules.
 For a standalone carry-forward preview file, set `role` to `"analyze-tags"`
 and include only `projects`, `version_order` and `tag_prefix` alongside it.
 
@@ -130,13 +131,12 @@ Return to `main-plus` after inspecting the checkout.
 | B option | Effect on eligible historical file versions |
 | --- | --- |
 | `--large-files keep` | Preserve all contents (default). |
-| `--large-files shrink` | Replace contents with a marker containing the original blob ID and byte count. |
+| `--large-files shrink` | Replace the whole file's contents with a one-line marker containing its name, original byte count and blob ID. |
 | `--large-files remove` | Delete the path in that snapshot. |
 
 `--threshold-bytes 500000` is the default. Only regular files strictly larger
-than the threshold qualify, regardless of extension. Symlinks and submodule
-entries are excluded. Transfer external Git LFS objects and submodule
-repositories separately if needed.
+than the threshold qualify, regardless of extension. Symlinks are excluded.
+Git LFS pointers are small, so they are kept as they are.
 
 Protection follows file content across renames. B's cutover and the selected
 A-only tip retain their contents. To protect another snapshot, add
@@ -149,6 +149,27 @@ A private copy keeps its bytes. For a file inherited at its original path,
 Git's merge of the unfiltered sources determines the result, including
 upstream replacements or deletions. A shared ancestor retains B's cleaned
 snapshot. See `projects.<id>.cleanup_overlap` in the local report.
+
+## Git LFS
+
+The migration moves LFS pointers, never the objects they refer to. Files tracked
+by LFS appear as pointers in `monorepo` until you copy their objects. Run these
+commands for each project that uses LFS before publishing. They need access to
+that system's source repositories and destination.
+
+```bash
+git -C migration-b/monorepo lfs fetch --all file:///srv/b/api.git
+git -C migration-b/monorepo lfs checkout
+git -C migration-b/monorepo lfs push --all file:///srv/b/monorepo.git
+```
+
+On A, use A's sources, destination and `migration-a/monorepo`.
+
+## Submodules
+
+The migration stops if any selected commit contains a submodule, including one
+that was later removed. Git reads `.gitmodules` only at the repository root, so
+a submodule moved into a project directory can no longer be cloned or updated.
 
 ## Release tags
 
@@ -217,7 +238,9 @@ including omitted projects, before adding private releases.
 
 | Symptom | What to do |
 | --- | --- |
-| Output directory already exists | Choose a fresh path for each retry. |
+| Output directory already exists | Choose a fresh path, or delete the earlier result if you no longer need it. |
+| Submodules are not supported | The message names the commit and path. Leave that project out, or migrate a copy of it whose history has no submodules. Use the same copy as the basis for both systems. |
+| `badTimezone` or `zeroPaddedDate` warnings | An old source commit has a malformed date. It is migrated unchanged. A server that checks objects on push might reject it. |
 | A includes upstream history beyond cutover | Pin an earlier A-local `downstream_ref` (column five in the list) and reuse B's package. |
 | Source merge conflict | In a separate A-local clone, merge B's pinned commit into a temporary branch based on the selected private tip. Resolve the conflict and set `downstream_ref` to that branch. |
 | Checksum mismatch | Transfer both files again from the same verified B output over a trusted channel. The checksum detects corruption but cannot authenticate the sender. |
