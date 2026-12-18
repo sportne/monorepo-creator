@@ -21,7 +21,7 @@ network isolation or push to any server.
 
 Use the same toolkit revision and Git version on both systems. You need Bash,
 Python 3.9+, Git 2.38+ with `git merge-tree --write-tree`, a Git author/committer
-identity, full source histories and space for the output and a temporary clone.
+identity, full SHA-1 source histories and space for the output and a temporary clone.
 The repository includes `git-filter-repo`. Before initializing any repository,
 the CLI clears Git's repository-specific environment variables, including
 `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE`. It checks that Git resolves to
@@ -91,6 +91,58 @@ following command instead. Choose the policy on B before transferring anything.
 ```bash
 bash scripts/monorepo_init.sh b --config config/repos.local --output migration-b \
   --large-files shrink --threshold-bytes 500000
+```
+
+### Check out historical commits with the other projects present
+
+Choose `--history interleave` on **B** when you want to check out a migrated
+commit and see the other projects as they stood at that point. A reads the
+strategy from the transfer package automatically. You can combine it with any
+cleanup policy.
+
+```bash
+bash scripts/monorepo_init.sh b --config config/repos.local --output migration-b \
+  --history interleave --large-files shrink --threshold-bytes 500000
+```
+
+The default `--history merge` joins each project's history at cutover. Earlier
+commits in that mode generally contain just one project. Interleaving changes
+the generated hashes, so choose the strategy before building the package.
+Allow extra temporary space for all filtered projects and memory for their
+commit graphs.
+
+With interleaving, Git's first-parent history defines each project's main line.
+The importer processes parents before children. Among ready commits it picks
+the earliest committer timestamp, breaking ties by project ID and then filtered
+commit ID. This reconstructs a timeline. It cannot guarantee that independently
+developed projects built together at every point.
+
+- A checkout includes the selected commit's own directory and the latest
+  main-line snapshots of the other projects. Directories appear once their
+  projects start and disappear when empty.
+- Side branches retain their own snapshots. Their changes enter the main line
+  at the merge. The first parent on the combined line advances across projects,
+  and the other merge parents remain attached, including multi-parent merges.
+- On A, a private checkout also includes other projects' latest private
+  main-line snapshots where available. A lagging project keeps its own version
+  until it takes an upstream merge. A separate merge joins histories when
+  needed, and a final merge brings in outstanding cutover changes.
+- A verifies every shared commit ID against B's version 2 manifest before
+  importing the private history. Checking out a B hash on A always shows B's
+  snapshot. Only A's private hashes can include A-only changes.
+
+To check out a specific hash, look up the **original** full commit ID in
+`projects.<id>.commits`. For example, set `old` to an original API commit and
+run the following on B. On A use `migration-a/local-report.json` and
+`migration-a/monorepo` instead.
+
+```bash
+old=$(git -C /srv/git/api.git rev-parse 'v4-cutover~1')
+new=$(python3 -c 'import json, sys
+print(json.load(open(sys.argv[1]))["projects"]["api"]["commits"][sys.argv[2]])' \
+  migration-b/transfer/manifest.json "$old")
+git -C migration-b/monorepo switch --detach "$new"
+git -C migration-b/monorepo switch main
 ```
 
 ### Optional historical file cleanup
@@ -193,8 +245,8 @@ prior-version maintenance in the original repositories.
 
 ## History and retries
 
-Moving files into directories changes commit IDs. The rewrite preserves merge
-parents and empty commits. Commit tags reachable from selected histories become
+Moving files into directories changes commit IDs. Both strategies preserve
+merge history and empty commits. Commit tags reachable from selected histories become
 `<id>-<tag>`. Other branches and tags outside these histories are excluded.
 If a shared tag points to the same rewritten commit on both systems, A keeps
 B's tag object and annotation. A conflicting target stops the import and
