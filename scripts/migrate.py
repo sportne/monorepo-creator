@@ -10,6 +10,9 @@ import sys
 import tempfile
 from dataclasses import dataclass
 
+from git_tools import check, check_scratch, git, resolve, tag_objects
+import interleave
+
 ROOT = Path(__file__).resolve().parents[1]
 FILTER = ROOT / "3rd-party/git-filter-repo.py"
 CALLBACK = ROOT / "scripts/large_files.callback"
@@ -27,34 +30,12 @@ class Project:
     plus: str = "main-plus"
 
 
-def git(repo, *args, data=None):
-    result = subprocess.run(["git", *args], cwd=repo, input=data, stdout=subprocess.PIPE)
-    if result.returncode:
-        raise ValueError(f"{repo}: git {args[0]} failed. {result.stdout.decode(errors='replace')}")
-    return result.stdout.decode().strip()
-
-
-def check(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
 def isolate_git():
     # A hook or wrapper may export GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE,
     # etc. Changing cwd alone then leaves Git targeting the caller's repo.
     # Clear them once for the CLI, including filter-repo and its children.
     for key in git(None, "rev-parse", "--local-env-vars").splitlines():
         os.environ.pop(key, None)
-
-
-def check_scratch(repo, *, bare):
-    expected = repo if bare else repo / ".git"
-    actual = Path(git(repo, "rev-parse", "--absolute-git-dir")).resolve()
-    is_bare = git(repo, "rev-parse", "--is-bare-repository") == "true"
-    check(actual == expected and is_bare == bare, f"Unexpected Git directory for {repo}: {actual}")
-    if not bare:
-        root = Path(git(repo, "rev-parse", "--show-toplevel")).resolve()
-        check(root == repo, f"Unexpected worktree for {repo}: {root}")
 
 
 def downstream_ref(value):
@@ -95,10 +76,6 @@ def sha256(path):
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def resolve(repo, ref):
-    return git(repo, "rev-parse", "--verify", ref + "^{commit}")
 
 
 def tree(repo, ref):
@@ -206,7 +183,7 @@ def select_downstream(repo, p, base):
     return plus
 
 
-def prepare(repo, p, policy, shared):
+def prepare(repo, p, policy, shared, interleaved):
     # --no-local prevents object hardlinks and alternates for local sources.
     git(None, "clone", "--quiet", "--no-local", "--bare", "--", p.url, str(repo))
     check_scratch(repo, bare=True)
@@ -249,9 +226,11 @@ def prepare(repo, p, policy, shared):
         # A reference that is itself a shared ancestor must retain B's ID.
         if plus not in shared["commits"]:
             protected.append(plus)
-            if overlap:
+            if overlap or interleaved:
                 # Preserve the original A-only snapshot, including files it
                 # inherited from an ancestor that was subsequently cleaned.
+                # Interleaving also needs the complete merged tree in staging,
+                # including any new blobs created by Git's content merge.
                 local_trees[plus] = tree(repo, plus)
                 if git(repo, "merge-base", base, plus) != base:
                     # Re-merging against a removed or replaced merge base can
@@ -265,7 +244,7 @@ def prepare(repo, p, policy, shared):
     mapping, stats = rewrite(repo, p, policy, protected, overlap, local_trees)
     expected_tags = {"refs/tags/" + p.key + "-" + ref[len("refs/tags/"):] for ref in tags}
     check(set(tag_objects(repo)) == expected_tags, f"{p.key}: tag set changed during filtering")
-    if shared:
+    if shared and not interleaved:
         check(mapping.get(base) == shared["filtered"] and
               all(mapping.get(old) == new for old, new in shared["commits"].items()),
               f"{p.key}: shared history differs from B. Check the toolkit and source history.")
@@ -293,11 +272,6 @@ def verify_folder(repo, commit, folder, expected):
     check((entry or empty) == expected,
           f"{folder}: migrated tree differs from the unfiltered source. "
           "Check the merge or retry with --large-files keep.")
-
-
-def tag_objects(repo):
-    refs = git(repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/tags")
-    return dict(line.split() for line in refs.splitlines())
 
 
 def integrate(mono, repo, p, downstream, first):
@@ -336,7 +310,8 @@ def integrate(mono, repo, p, downstream, first):
 def import_main(mono, incoming, config):
     check_scratch(mono, bare=False)
     manifest = json.loads((incoming / "manifest.json").read_text())
-    check(manifest["version"] == 1, "Unsupported manifest version")
+    check((manifest["version"], manifest.get("history", "merge")) in
+          ((1, "merge"), (2, "interleave")), "Unsupported manifest version or history strategy")
     policy = manifest["policy"]
     check(policy["action"] in ("keep", "remove", "shrink") and policy["bytes"] > 0,
           "Invalid cleanup policy")
@@ -373,14 +348,21 @@ def migrate(args):
                 git(ROOT, "check-ref-format", "refs/tags/" + args.protect_tag)
             policy = dict(action=args.large_files, bytes=args.threshold_bytes,
                           protect_tag=args.protect_tag)
+        interleaved = (shared.get("history") if downstream else args.history) == "interleave"
+        stage = Path(scratch) / "interleaved.git"
         records = {}
         for i, (key, project) in enumerate(config.items()):
             print(f"Processing {key} into {project.folder}/", flush=True)
             with tempfile.TemporaryDirectory(dir=scratch) as work:
                 repo = Path(work) / "source.git"
                 records[key] = prepare(repo, project, policy,
-                                       shared["projects"][key] if downstream else None)
-                integrate(mono, repo, project, downstream, first=(i == 0))
+                                       shared["projects"][key] if downstream else None, interleaved)
+                if interleaved:
+                    interleave.collect(stage, repo, i)
+                else:
+                    integrate(mono, repo, project, downstream, first=(i == 0))
+        if interleaved:
+            interleave.finish(stage, mono, records, shared)
 
         main = resolve(mono, MAIN)
         if downstream:
@@ -395,6 +377,8 @@ def migrate(args):
         git(mono, "fsck", "--full", "--no-dangling")
         check(not git(mono, "status", "--porcelain"), "Dirty output tree")
         report = dict(version=1, main=main, policy=policy, projects=records)
+        if interleaved:
+            report.update(version=2, history="interleave")
         if downstream:
             report["main_plus"] = resolve(mono, PLUS)
             destination = output / "local-report.json"
@@ -415,6 +399,8 @@ def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     roles = parser.add_subparsers(dest="role", required=True)
     b = roles.add_parser("b", help="Build main and a one-way transfer package")
+    b.add_argument("--history", choices=["merge", "interleave"], default="merge",
+                   help="Merge project histories (default) or interleave historical snapshots")
     b.add_argument("--large-files", choices=["keep", "remove", "shrink"], default="keep")
     b.add_argument("--threshold-bytes", type=int, default=500_000)
     b.add_argument("--protect-tag", help="Also protect this tag in every project")
