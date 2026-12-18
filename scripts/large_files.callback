@@ -1,0 +1,33 @@
+# Body of git-filter-repo's file_info_callback. Blob IDs are bytes.
+# A deletion is different from skipping an edit, which resurrects the
+# previous, smaller version at the same path.
+if mode not in (b'100644', b'100755'):
+    return filename, mode, blob_id
+
+if not value.data:
+    with open(os.environ['MIGRATION_PROTECTED'], 'rb') as source:
+        value.data['protected'] = set(source.read().split())
+    value.data['limit'] = int(os.environ['MIGRATION_LIMIT'])
+    value.data['action'] = os.environ['MIGRATION_ACTION']
+    value.data['replacements'] = {}
+
+if blob_id in value.data['protected']:
+    return filename, mode, blob_id
+
+replacements = value.data['replacements']
+if blob_id not in replacements:
+    size = value.get_size_by_identifier(blob_id)
+    if size <= value.data['limit']:
+        return filename, mode, blob_id
+    with open(os.environ['MIGRATION_SIZES'], 'a') as sizes:
+        print(size, file=sizes)
+    if value.data['action'] == 'remove':
+        replacements[blob_id] = None
+    else:
+        note = b'Historical file omitted: git blob %s (%d bytes)\n' % (blob_id, size)
+        replacements[blob_id] = value.insert_file_with_contents(note)
+
+replacement = replacements[blob_id]
+if replacement is None:
+    return filename, None, blob_id
+return filename, mode, replacement

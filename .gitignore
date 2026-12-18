@@ -1,8 +1,10 @@
-# Ignore the actual monorepo managed by our scripts
-monorepo/
-
-# Ignore temporary working clones, cache dirs, logs
-tmp/
+# Migration outputs and local source lists
+/migration-*/
+/monorepo/
+/tmp/
+/config/*.local
+*.bundle
 *.log
 *.bak
+__pycache__/
 .DS_Store
