@@ -38,6 +38,32 @@ def check(condition, message):
         raise ValueError(message)
 
 
+def isolate_git():
+    # A hook or wrapper may export GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE,
+    # etc. Changing cwd alone then leaves Git targeting the caller's repo.
+    # Clear them once for the CLI, including filter-repo and its children.
+    for key in git(None, "rev-parse", "--local-env-vars").splitlines():
+        os.environ.pop(key, None)
+
+
+def check_scratch(repo, *, bare):
+    expected = repo if bare else repo / ".git"
+    actual = Path(git(repo, "rev-parse", "--absolute-git-dir")).resolve()
+    is_bare = git(repo, "rev-parse", "--is-bare-repository") == "true"
+    check(actual == expected and is_bare == bare, f"Unexpected Git directory for {repo}: {actual}")
+    if not bare:
+        root = Path(git(repo, "rev-parse", "--show-toplevel")).resolve()
+        check(root == repo, f"Unexpected worktree for {repo}: {root}")
+
+
+def downstream_ref(value):
+    if re.fullmatch(r"[0-9a-f]{40}", value):
+        return value
+    ref = value if value.startswith(("refs/heads/", "refs/tags/")) else "refs/heads/" + value
+    git(ROOT, "check-ref-format", ref)
+    return ref
+
+
 def projects(path):
     result = {}
     folders = set()
@@ -56,8 +82,6 @@ def projects(path):
         check(p.ref == MAIN or p.ref.startswith("refs/tags/"),
               f"{location}: use refs/heads/main or refs/tags/<name>")
         git(ROOT, "check-ref-format", p.ref)
-        if p.plus != "-":
-            git(ROOT, "check-ref-format", "refs/heads/" + p.plus)
         result[p.key] = p
         folders.add(p.folder.casefold())
     check(result, "No projects configured")
@@ -87,6 +111,7 @@ def tag_names(repo, *tips):
 
 def select_history(repo, base, plus):
     """Keep only the selected tips and commit tags reachable from them."""
+    check_scratch(repo, bare=True)
     tips = {MAIN: base}
     if plus:
         tips[PLUS] = plus
@@ -100,6 +125,7 @@ def select_history(repo, base, plus):
 
 
 def rewrite(repo, project, policy, protected):
+    check_scratch(repo, bare=True)
     # Preserve merge topology and avoid context-dependent rewriting of abbreviated
     # commit IDs embedded in messages when A has additional objects.
     args = [sys.executable, str(FILTER), "--force", "--quiet",
@@ -125,23 +151,38 @@ def rewrite(repo, project, policy, protected):
     return dict(line.split() for line in lines[1:]), stats
 
 
+def select_downstream(repo, p, base):
+    """A's mirrored main bounds the upstream history admitted through main-plus."""
+    mirror = resolve(repo, MAIN)
+    git(repo, "merge-base", "--is-ancestor", base, mirror)
+    if p.plus == "-":
+        return None
+    plus = resolve(repo, downstream_ref(p.plus))
+    # All history shared with the mirror must be reachable from B's cutover.
+    # Include every merge base so this also covers criss-cross merges.
+    common = git(repo, "merge-base", "--all", mirror, plus).splitlines()
+    extra = git(repo, "rev-list", "-1", *common, "--not", base)
+    check(not extra, f"{p.key}: {p.plus} includes upstream history outside B's cutover "
+          f"({extra}). Select an earlier A-local tag or commit in column five.")
+    return plus
+
+
 def prepare(repo, p, policy, shared):
     # --no-local prevents object hardlinks and alternates for local sources.
     git(None, "clone", "--quiet", "--no-local", "--bare", "--", p.url, str(repo))
+    check_scratch(repo, bare=True)
     check(git(repo, "rev-parse", "--is-shallow-repository") == "false",
           f"{p.key}: full source history required")
-    base = resolve(repo, p.ref)
     plus = None
     if shared:
-        pinned = shared["source"]
-        if p.ref == MAIN:
-            # A's legacy main may have moved forward since B's export.
-            git(repo, "merge-base", "--is-ancestor", pinned, base)
-        else:
-            check(base == pinned, f"{p.key}: shared tag does not match B")
-        base = pinned
-        if p.plus != "-":
-            plus = resolve(repo, "refs/heads/" + p.plus)
+        base = shared["source"]
+        if p.ref != MAIN:
+            check(resolve(repo, p.ref) == base, f"{p.key}: shared tag does not match B")
+        plus = select_downstream(repo, p, base)
+    else:
+        base = resolve(repo, p.ref)
+        if p.ref != MAIN:
+            git(repo, "merge-base", "--is-ancestor", base, MAIN)
 
     tag = None
     protected = [base]
@@ -189,10 +230,24 @@ def tag_objects(repo):
 
 
 def integrate(mono, repo, p, downstream, first):
-    # Use FETCH_HEAD so the output has no legacy remotes or temporary refs.
+    check_scratch(mono, bare=False)
     tip = PLUS if downstream and p.plus != "-" else MAIN
+    commit = resolve(repo, tip)
     tags = tag_objects(repo)
-    git(mono, "fetch", "--quiet", "--no-tags", str(repo), tip, "refs/tags/*:refs/tags/*")
+    existing = tag_objects(mono)
+    specs = [tip]
+    for ref in tags:
+        if ref not in existing:
+            specs.append(f"{ref}:{ref}")
+            continue
+        # B owns shared tag metadata. Two distinct annotations can point to
+        # the same rewritten commit. Never overwrite B's tag with A's copy.
+        if tags[ref] != existing[ref]:
+            check(downstream and resolve(repo, ref) == resolve(mono, ref),
+                  f"{p.key}: tag collision at {ref}: different target commits")
+        tags[ref] = existing[ref]
+    git(mono, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--stdin",
+        str(repo), data=("\n".join(specs) + "\n").encode())
     imported = tag_objects(mono)
     for ref, expected in tags.items():
         check(imported.get(ref) == expected,
@@ -200,14 +255,15 @@ def integrate(mono, repo, p, downstream, first):
     if downstream and p.plus == "-":
         return
     if first and not downstream:
-        git(mono, "reset", "--hard", "FETCH_HEAD")
+        git(mono, "reset", "--hard", commit)
     else:
         options = [] if downstream else ["--allow-unrelated-histories"]
         git(mono, "merge", "--no-ff", "--no-edit", *options, "-m",
-            f"Integrate {p.key} into {'main-plus' if downstream else 'main'}", "FETCH_HEAD")
+            f"Integrate {p.key} into {'main-plus' if downstream else 'main'}", commit)
 
 
 def import_main(mono, incoming, config):
+    check_scratch(mono, bare=False)
     manifest = json.loads((incoming / "manifest.json").read_text())
     check(manifest["version"] == 1, "Unsupported manifest version")
     policy = manifest["policy"]
@@ -229,6 +285,7 @@ def import_main(mono, incoming, config):
 
 
 def migrate(args):
+    isolate_git()
     config = projects(args.config)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)

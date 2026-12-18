@@ -1,7 +1,8 @@
 # Monorepo Creator
 
 Start a new major version in a monorepo while keeping the legacy repositories
-active for maintenance releases. Run the migration once on B and once on A.
+active for maintenance releases. **B is upstream. A is downstream.** Build the
+shared monorepo once on B, then import it on A.
 The scripts read the legacy repositories, work in disposable clones and leave
 publication to you. There is no legacy update step.
 
@@ -21,7 +22,10 @@ network isolation or push to any server.
 Use the same toolkit revision and Git version on both systems. You need Bash,
 Python 3.9+, Git 2.38+ with `git merge-tree --write-tree`, a Git author/committer
 identity, full source histories and space for the output and a temporary clone.
-The repository includes `git-filter-repo`.
+The repository includes `git-filter-repo`. Before initializing any repository,
+the CLI clears Git's repository-specific environment variables, including
+`GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE`. It checks that Git resolves to
+the expected temporary repository before rewriting history or updating a worktree.
 
 On **each system**, copy the example and edit the URLs to point to local sources.
 
@@ -29,14 +33,15 @@ On **each system**, copy the example and edit the URLs to point to local sources
 cp config/repos.conf config/repos.local
 ```
 
-Each line contains three required fields and two optional fields, separated by
-whitespace. For example, on B you might use the following paths.
+Each line contains three required fields, an optional shared ref and an optional
+downstream ref, separated by whitespace. B needs only its own sources and
+shared refs. For example, B's configuration might look like this.
 
 ```text
-# id   source                folder  shared-ref             A-branch
-api    /srv/git/api.git      api     refs/tags/v4-cutover   main-plus
-web    /srv/git/web.git      web     refs/heads/main        main-plus
-docs   /srv/git/docs.git     docs    refs/heads/main        -
+# id   source                folder  shared-ref
+api    /srv/git/api.git      api     refs/tags/v4-cutover
+web    /srv/git/web.git      web     refs/heads/main
+docs   /srv/git/docs.git     docs    refs/heads/main
 ```
 
 - Use the same unique project IDs, top-level directory names and shared refs on
@@ -45,11 +50,32 @@ docs   /srv/git/docs.git     docs    refs/heads/main        -
 - The shared ref defaults to `refs/heads/main`. B records its exact commit.
   A must have that commit on its local `main`, even if the branch has advanced.
 - For a repeatable cutover while maintenance continues, use a tag such as
-  `refs/tags/v4-cutover`. It must resolve to the same commit on both systems.
-  Different projects can use different tags.
-- The last column is read on A. It defaults to `main-plus`. Use `-` for a project
-  with no A-specific development. A missing configured branch is an error.
-  Review each A tip before migration. All its ancestors will be included.
+  `refs/tags/v4-cutover`. It must resolve to the same commit in the history of
+  `main` on both systems. Different projects can use different tags.
+
+### Pin A's cutover separately
+
+The shared tag pins B's contribution only. On A, select the last desired
+`main-plus` commit before later maintenance merges. For a reproducible cutover,
+put its full 40-character commit ID or a local tag such as
+`refs/tags/v4-cutover-plus` in column five. Keep this selection on A.
+
+```text
+# id   A-local source            folder  shared-ref             downstream-ref
+api    /srv/a/git/api.git        api     refs/tags/v4-cutover   refs/tags/v4-cutover-plus
+web    /srv/a/git/web.git        web     refs/heads/main        main-plus
+docs   /srv/a/git/docs.git       docs    refs/heads/main        -
+```
+
+A branch name such as `main-plus` (the default) reads the branch tip at run time.
+Use `-` for a project with no A-specific changes. The selected ref must exist.
+An A-local tag or branch must be available in the configured source clone.
+
+Keep A's legacy `main` mirror current through all upstream merges in the selected
+history. A rejects a selection that shares commits with that mirror beyond B's
+cutover. Choose an earlier A-local ref and retry with the same package. A
+lagging branch is fine. The check uses Git ancestry, so review cherry-picks and
+changes absent from the mirror separately.
 
 ## 2. Build on B
 
@@ -81,7 +107,7 @@ files. Symlinks and submodule entries are excluded. Git LFS pointers are small
 Git files. This tool does not transfer external LFS objects or submodule repos.
 
 Protection follows file **content**, even across renames. The selected B snapshot
-and A's selected branch tip retain their exact contents. An older version of a
+and A's selected snapshot retain their exact contents. An older version of a
 file can be cleaned even if the path still exists. To preserve one more snapshot
 while migrating from `main`, add `--protect-tag v3-release` on B. The tag must
 exist in every project, be an ancestor of the selected commit, and resolve to
@@ -108,7 +134,8 @@ authenticate the sender. Keep B's original package so retries use the same commi
 
 ## 3. Import on A
 
-Use A's own `config/repos.local`. Supply the **local directory** containing both
+Use A's own `config/repos.local` with the downstream refs chosen above.
+Supply the **local directory** containing both
 transferred files. The following example assumes `/incoming/v4`.
 
 ```bash
@@ -151,6 +178,9 @@ prior-version maintenance in the original repositories.
 Moving files into directories changes commit IDs. The rewrite preserves merge
 parents and empty commits. Commit tags reachable from selected histories become
 `<id>-<tag>`. Other branches and tags outside these histories are excluded.
+If a shared tag points to the same rewritten commit on both systems, A keeps
+B's tag object and annotation. A conflicting target stops the import and
+identifies the tag. Tags unique to A stay on A.
 Original signatures cannot attest to rewritten objects. Keep original signed
 releases in the source repositories.
 
