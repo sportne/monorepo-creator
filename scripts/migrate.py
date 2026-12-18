@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from git_tools import check, check_scratch, git, resolve, tag_objects
 import interleave
 import release_tags
+import versions
 
 ROOT = Path(__file__).resolve().parents[1]
 FILTER = ROOT / "3rd-party/git-filter-repo.py"
@@ -184,12 +185,16 @@ def select_downstream(repo, p, base):
     return plus
 
 
-def prepare(repo, p, policy, shared, interleaved):
+def clone_source(repo, p):
     # --no-local prevents object hardlinks and alternates for local sources.
     git(None, "clone", "--quiet", "--no-local", "--bare", "--", p.url, str(repo))
     check_scratch(repo, bare=True)
     check(git(repo, "rev-parse", "--is-shallow-repository") == "false",
           f"{p.key}: full source history required")
+
+
+def prepare(repo, p, policy, shared, interleaved, versioned):
+    clone_source(repo, p)
     plus = None
     if shared:
         base = shared["source"]
@@ -242,6 +247,12 @@ def prepare(repo, p, policy, shared, interleaved):
                     local_trees[integration] = expected
     snapshots = {tip: tree(repo, tip) for tip in protected}
     tags = select_history(repo, base, integration or plus)
+    names = {ref[len("refs/tags/"):] for ref in tags}
+    if versioned:
+        targets = versions.tag_commits(repo, sorted(names))
+        if shared:
+            for name, oid in shared.get("tag_commits", {}).items():
+                check(targets.setdefault(name, oid) == oid, f"{p.key}: tag collision at refs/tags/{p.key}-{name}")
     mapping, stats = rewrite(repo, p, policy, protected, overlap, local_trees)
     expected_tags = {"refs/tags/" + p.key + "-" + ref[len("refs/tags/"):] for ref in tags}
     check(set(tag_objects(repo)) == expected_tags, f"{p.key}: tag set changed during filtering")
@@ -264,7 +275,9 @@ def prepare(repo, p, policy, shared, interleaved):
                   f"({policy['action']}). Keeping B's history and the original merge result "
                   "on A. See cleanup_overlap in local-report.json.",
                   file=sys.stderr)
-    return record, {ref[len("refs/tags/"):] for ref in tags}
+    if versioned:
+        record["tag_commits"] = targets
+    return record, names
 
 
 def verify_folder(repo, commit, folder, expected):
@@ -311,8 +324,15 @@ def integrate(mono, repo, p, downstream, first):
 def import_main(mono, incoming, config):
     check_scratch(mono, bare=False)
     manifest = json.loads((incoming / "manifest.json").read_text())
-    check((manifest["version"], manifest.get("history", "merge")) in
-          ((1, "merge"), (2, "interleave")), "Unsupported manifest version or history strategy")
+    history = manifest.get("history", "merge")
+    if manifest["version"] == 3:
+        check(history in ("merge", "interleave") and manifest["tag_strategy"] == "carry-forward"
+              and manifest["version_order"] in ("components", "semantic")
+              and manifest["tag_prefix"] in ("v", "V", "") and isinstance(manifest["combine_tags"], bool)
+              and isinstance(manifest["combined_tags"], dict), "Invalid carry-forward manifest")
+    else:
+        check((manifest["version"], history) in ((1, "merge"), (2, "interleave"))
+              and "tag_strategy" not in manifest, "Unsupported manifest version or history strategy")
     policy = manifest["policy"]
     check(policy["action"] in ("keep", "remove", "shrink") and policy["bytes"] > 0,
           "Invalid cleanup policy")
@@ -326,14 +346,56 @@ def import_main(mono, incoming, config):
     git(mono, "bundle", "verify", str(bundle))
     git(mono, "fetch", "--quiet", "--no-tags", str(bundle), MAIN, "refs/tags/*:refs/tags/*")
     check(resolve(mono, "FETCH_HEAD") == manifest["main"], "Bundle main differs from manifest")
+    if manifest["version"] == 3:
+        release_tags.verify_inventory(mono, manifest)
     git(mono, "reset", "--hard", "FETCH_HEAD")
     git(mono, "switch", "-q", "-c", "main-plus")
     return manifest
 
 
+def analyze_tags(config, args):
+    """Preview B's selected histories without filtering or creating an output."""
+    projects = {}
+    order = args.version_order or "components"
+    prefix = "v" if args.tag_prefix is None else args.tag_prefix
+    for key, project in sorted(config.items()):
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch).resolve() / "source.git"
+            clone_source(repo, project)
+            base = resolve(repo, project.ref)
+            git(repo, "merge-base", "--is-ancestor", base, MAIN)
+            names = [ref[len("refs/tags/"):] for ref in tag_names(repo, base)]
+            projects[key] = versions.tag_commits(repo, names)
+    plan, skipped = versions.plan(projects, order, prefix)
+    versions.warn_ignored(skipped)
+    print("Release", *projects, sep="\t")
+    for name, sources in plan.items():
+        print(name, *(sources.get(key, "-") for key in projects), sep="\t")
+
+
+def release_options(args, shared):
+    automatic = args.combine_tags or (not args.combine_tag and bool(shared and shared.get("combine_tags")))
+    strategy = args.tag_strategy
+    if shared and "combined_tags" in shared:
+        upstream = shared.get("tag_strategy", "strict")
+        check(strategy in (None, upstream), "Tag strategy differs from B")
+        strategy = upstream
+    if strategy == "carry-forward" or args.version_order or args.tag_prefix is not None:
+        check(strategy != "strict", "Version ordering and prefixes require carry-forward")
+        if shared and shared.get("tag_strategy") == "carry-forward":
+            check(args.version_order in (None, shared["version_order"]) and
+                  args.tag_prefix in (None, shared["tag_prefix"]), "Version settings differ from B")
+            return automatic, shared["version_order"], shared["tag_prefix"]
+        prefix = "v" if args.tag_prefix is None else args.tag_prefix
+        return not args.combine_tag, args.version_order or "components", prefix
+    return automatic or (args.tag_strategy == "strict" and not args.combine_tag), None, None
+
+
 def migrate(args):
     isolate_git()
     config = projects(args.config)
+    if args.role == "analyze-tags":
+        return analyze_tags(config, args)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     downstream = args.role == "a"
@@ -351,9 +413,8 @@ def migrate(args):
                           protect_tag=args.protect_tag)
         interleaved = (shared.get("history") if downstream else args.history) == "interleave"
         inherited = shared.get("combined_tags", {}) if downstream else {}
-        common = args.combine_tags or (downstream and not args.combine_tag and
-                                       shared.get("combine_tags", False))
-        combining = bool(common or args.combine_tag or inherited)
+        common, order, prefix = release_options(args, shared)
+        combining = bool(common or args.combine_tag or inherited or order)
         if downstream:
             imported_tags = tag_objects(mono)
         stage = Path(scratch) / "interleaved.git"
@@ -363,7 +424,7 @@ def migrate(args):
             with tempfile.TemporaryDirectory(dir=scratch) as work:
                 repo = Path(work) / "source.git"
                 source = shared["projects"][key] if downstream else None
-                record, tags = prepare(repo, project, policy, source, interleaved)
+                record, tags = prepare(repo, project, policy, source, interleaved, bool(order))
                 if combining:
                     # Keep exact membership. Project IDs can themselves contain
                     # hyphens, so splitting the final tag names is ambiguous.
@@ -389,7 +450,7 @@ def migrate(args):
                 git(mono, "merge-base", "--is-ancestor", record["commits"][record["plus"]], PLUS)
             verify_folder(mono, "HEAD", record["folder"], record["expected_tree"])
         if combining:
-            releases = release_tags.combine(mono, records, common, args.combine_tag, inherited)
+            releases = release_tags.combine(mono, records, common, args.combine_tag, shared, order, prefix)
         if downstream:
             final_tags = tag_objects(mono)
             for ref, oid in imported_tags.items():
@@ -400,7 +461,9 @@ def migrate(args):
         if interleaved:
             report.update(version=2, history="interleave")
         if combining:
-            report.update(combine_tags=common, combined_tags=releases)
+            report.update(releases)
+            if order:
+                report.update(version=3, history="interleave" if interleaved else "merge")
         if downstream:
             report["main_plus"] = resolve(mono, PLUS)
             destination = output / "local-report.json"
@@ -428,13 +491,21 @@ def cli():
     b.add_argument("--protect-tag", help="Also protect this tag in every project")
     a = roles.add_parser("a", help="Import B's main and merge local main-plus histories")
     a.add_argument("--input", type=Path, required=True, help="Local copy of B's transfer directory")
+    preview = roles.add_parser("analyze-tags", help="Preview carry-forward releases on B")
+    for role in (a, b, preview):
+        role.add_argument("--config", type=Path, default=ROOT / "config/repos.conf")
+        role.add_argument("--version-order", choices=["components", "semantic"],
+                          help="Compare dot/hyphen components (default) or use SemVer 2.0.0")
+        role.add_argument("--tag-prefix", choices=["v", "V", ""], metavar="PREFIX",
+                          help="Prefix for versioned release tags (v, V or empty)")
     for role in (a, b):
+        role.add_argument("--tag-strategy", choices=["strict", "carry-forward"],
+                          help="Match exact names (default) or carry earlier versions forward")
         tags = role.add_mutually_exclusive_group()
         tags.add_argument("--combine-tags", action="store_true",
-                          help="Also create release tags for names shared by all projects")
+                          help="Combine all eligible release tags")
         tags.add_argument("--combine-tag", action="append", default=[], metavar="NAME",
-                          help="Combine this tag from every project (repeatable)")
-        role.add_argument("--config", type=Path, default=ROOT / "config/repos.conf")
+                          help="Combine this release (repeatable)")
         role.add_argument("--output", type=Path, required=True, help="A new directory")
     try:
         migrate(parser.parse_args())
