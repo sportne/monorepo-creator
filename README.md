@@ -145,6 +145,43 @@ git -C migration-b/monorepo switch --detach "$new"
 git -C migration-b/monorepo switch main
 ```
 
+### Combined release tags
+
+By default the migration keeps individual project tags such as
+`api-v2.1.2` and `web-v2.1.2`. If those projects released together, add
+`--combine-tag v2.1.2` to create a third tag, `v2.1.2`. Repeat the option
+for other releases, or use `--combine-tags` to combine **all** tag names
+shared by every configured project. Both history strategies support this.
+
+```bash
+bash scripts/monorepo_init.sh b --config config/repos.local --output migration-b \
+  --history interleave --combine-tag v2.1.2
+git -C migration-b/monorepo switch --detach refs/tags/v2.1.2
+git -C migration-b/monorepo switch main
+```
+
+The combined tag is a lightweight tag on a separate commit. Its tree takes
+each directory from that project's own migrated tag, even when the projects
+were tagged weeks apart. Its parents are the distinct tagged commits in
+project ID order. Neither branch moves. Publish the tags explicitly, for
+example with `git push <remote> --tags`, since a branch push alone can omit
+these snapshots.
+
+- At least two projects must be configured. Only commit tags reachable from
+  the selected histories qualify. Automatic mode skips incomplete releases.
+  An explicitly requested tag missing from a project stops the migration.
+  Name collisions also stop the migration.
+- Cleanup still applies. To retain the original bytes of a particular shared
+  release, use `--protect-tag v2.1.2` alongside `--combine-tag v2.1.2` on B.
+  Use `--large-files keep` to retain all historical contents.
+- A imports B's combined tags unchanged and verifies their hashes against the
+  manifest and the individual project snapshots. With `--combine-tags` on B,
+  A also combines additional common names automatically. Give private releases
+  distinct names such as `v2.1.2-plus`. Pass `--combine-tag v2.1.2-plus` on A
+  to select just that additional release. B's releases always stay in place.
+- The `combined_tags` map in the manifest and local report lists release names
+  and commit IDs. A-only releases stay on A.
+
 ### Optional historical file cleanup
 
 | `--large-files` | Treatment of eligible historical file versions |
@@ -194,7 +231,7 @@ After the command prints `Verified`, run your build and tests in
 `migration-b/monorepo`. Transfer **only** the two files in `migration-b/transfer/`
 together through the approved channel.
 
-- `main.bundle` contains B's monorepo `main` and prefixed tags.
+- `main.bundle` contains B's monorepo `main`, prefixed tags and any combined releases.
 - `manifest.json` records the main SHA, selected commits, original-to-rewritten
   commit maps, cleanup policy, per-project counts and bundle SHA-256. Counts
   measure original blob bytes, not compressed disk savings.

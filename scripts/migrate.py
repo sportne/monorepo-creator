@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from git_tools import check, check_scratch, git, resolve, tag_objects
 import interleave
+import release_tags
 
 ROOT = Path(__file__).resolve().parents[1]
 FILTER = ROOT / "3rd-party/git-filter-repo.py"
@@ -263,7 +264,7 @@ def prepare(repo, p, policy, shared, interleaved):
                   f"({policy['action']}). Keeping B's history and the original merge result "
                   "on A. See cleanup_overlap in local-report.json.",
                   file=sys.stderr)
-    return record
+    return record, {ref[len("refs/tags/"):] for ref in tags}
 
 
 def verify_folder(repo, commit, folder, expected):
@@ -349,14 +350,27 @@ def migrate(args):
             policy = dict(action=args.large_files, bytes=args.threshold_bytes,
                           protect_tag=args.protect_tag)
         interleaved = (shared.get("history") if downstream else args.history) == "interleave"
+        inherited = shared.get("combined_tags", {}) if downstream else {}
+        common = args.combine_tags or (downstream and not args.combine_tag and
+                                       shared.get("combine_tags", False))
+        combining = bool(common or args.combine_tag or inherited)
+        if downstream:
+            imported_tags = tag_objects(mono)
         stage = Path(scratch) / "interleaved.git"
         records = {}
         for i, (key, project) in enumerate(config.items()):
             print(f"Processing {key} into {project.folder}/", flush=True)
             with tempfile.TemporaryDirectory(dir=scratch) as work:
                 repo = Path(work) / "source.git"
-                records[key] = prepare(repo, project, policy,
-                                       shared["projects"][key] if downstream else None, interleaved)
+                source = shared["projects"][key] if downstream else None
+                record, tags = prepare(repo, project, policy, source, interleaved)
+                if combining:
+                    # Keep exact membership. Project IDs can themselves contain
+                    # hyphens, so splitting the final tag names is ambiguous.
+                    if source:
+                        tags.update(source.get("tags", []))
+                    record["tags"] = sorted(tags)
+                records[key] = record
                 if interleaved:
                     interleave.collect(stage, repo, i)
                 else:
@@ -374,11 +388,19 @@ def migrate(args):
             if record["plus"]:
                 git(mono, "merge-base", "--is-ancestor", record["commits"][record["plus"]], PLUS)
             verify_folder(mono, "HEAD", record["folder"], record["expected_tree"])
+        if combining:
+            releases = release_tags.combine(mono, records, common, args.combine_tag, inherited)
+        if downstream:
+            final_tags = tag_objects(mono)
+            for ref, oid in imported_tags.items():
+                check(final_tags.get(ref) == oid, f"Imported tag changed: {ref}")
         git(mono, "fsck", "--full", "--no-dangling")
         check(not git(mono, "status", "--porcelain"), "Dirty output tree")
         report = dict(version=1, main=main, policy=policy, projects=records)
         if interleaved:
             report.update(version=2, history="interleave")
+        if combining:
+            report.update(combine_tags=common, combined_tags=releases)
         if downstream:
             report["main_plus"] = resolve(mono, PLUS)
             destination = output / "local-report.json"
@@ -407,6 +429,11 @@ def cli():
     a = roles.add_parser("a", help="Import B's main and merge local main-plus histories")
     a.add_argument("--input", type=Path, required=True, help="Local copy of B's transfer directory")
     for role in (a, b):
+        tags = role.add_mutually_exclusive_group()
+        tags.add_argument("--combine-tags", action="store_true",
+                          help="Also create release tags for names shared by all projects")
+        tags.add_argument("--combine-tag", action="append", default=[], metavar="NAME",
+                          help="Combine this tag from every project (repeatable)")
         role.add_argument("--config", type=Path, default=ROOT / "config/repos.conf")
         role.add_argument("--output", type=Path, required=True, help="A new directory")
     try:

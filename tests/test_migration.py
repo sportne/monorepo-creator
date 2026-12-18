@@ -23,11 +23,31 @@ def commit(repo, message):
     git(repo, "commit", "-qm", message)
 
 
-class Migration(unittest.TestCase):
+class MigrationCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def run_tool(self, role, *flags, failure=None, env=ENV, suffix=""):
+        out = self.root / ("out-" + role + suffix)
+        args = ["bash", SCRIPT, role, "--config", self.root / role, "--output", out, *flags]
+        if role == "a":
+            args.extend(["--input", self.root / "out-b/transfer"])
+        result = subprocess.run(args, cwd=self.root, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        self.log = result.stdout
+        if failure:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(failure, result.stdout)
+        else:
+            self.assertEqual(result.returncode, 0, result.stdout)
+        return out / "monorepo"
+
+
+class Migration(MigrationCase):
+    def setUp(self):
+        super().setUp()
         self.b = self.root / "up"
         self.a = self.root / "down"
         self.b.mkdir()
@@ -65,21 +85,6 @@ class Migration(unittest.TestCase):
 
     def config(self, role, repo, ref="refs/heads/main", plus="main-plus"):
         (self.root / role).write_bytes(f"# test\r\n\r\nx {repo} src {ref} {plus}".encode())
-
-    def run_tool(self, role, *flags, failure=None, env=ENV, suffix=""):
-        out = self.root / ("out-" + role + suffix)
-        args = ["bash", SCRIPT, role, "--config", self.root / role, "--output", out, *flags]
-        if role == "a":
-            args.extend(["--input", self.root / "out-b/transfer"])
-        result = subprocess.run(args, cwd=self.root, env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True)
-        self.log = result.stdout
-        if failure:
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(failure, result.stdout)
-        else:
-            self.assertEqual(result.returncode, 0, result.stdout)
-        return out / "monorepo"
 
     def test_inherited_git_environment_cannot_redirect_either_role(self):
         sentinel = self.root / "unrelated"
